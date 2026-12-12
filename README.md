@@ -94,13 +94,11 @@ calls `read_video({"video": "<path>", "question": "..."})`.
 ## Compatibility
 
 `read_video` sends an OpenAI-standard `video_url` (base64). It works with any
-OpenAI-compatible backend whose model actually accepts video input:
+OpenAI-compatible backend whose model actually accepts video input.
+
+Tested against:
 
 | Backend | Video input | `read_video` |
 |---------|-------------|--------------|
 | NInfer  | yes         | ✅ tested |
-| vLLM (Qwen2.5-VL / Qwen3-VL) | yes | ✅ supported |
-| llama.cpp / mtmd (new) | yes | ⚠️ version-dependent |
-| LocalAI (new) | yes | ⚠️ version-dependent |
-| Ollama (stock) | no | ❌ |
-| basalt | yes | ✅ tested |
+| basalt  | yes         | ✅ tested |
