@@ -63,35 +63,89 @@ function currentProvider(): { baseUrl?: string; apiKey?: string } | undefined {
 }
 
 // Endpoint resolution, in priority order:
-//   env override  >  pi-injected ctx.model.config  >  pi getApiKeyAndHeaders  >  models.json
-// pi injects the active provider's config into the extension context; the env
-// PI_PROVIDER is NOT available at extension runtime, so ctx is the primary source.
-async function resolveEndpoint(ctx: any): Promise<{ baseUrl?: string; apiKey?: string; model?: string }> {
-  const cfg = (ctx?.model?.config as any) ?? {};
+//   1. env overrides (READ_VIDEO_*)
+//   2. pi live state: ctx.model (reflects in-session /model switches) resolved through
+//      ctx.modelRegistry (getProviderAuth / getProvider), the same source pi itself
+//      uses to send requests, including for pi.registerProvider() providers.
+//   3. legacy fallback: PI_PROVIDER env / settings.json defaultProvider + models.json
+//      (kept for older pi versions where ctx.model is not injected; note that
+//      settings.json is the GLOBAL default and does not follow in-session /model switches).
+async function resolveEndpoint(ctx: any): Promise<{ baseUrl?: string; apiKey?: string; model?: string; headers?: Record<string, string>; source?: string }> {
   const envBase = process.env.READ_VIDEO_BASE_URL;
   const envKey = process.env.READ_VIDEO_API_KEY;
   const envModel = process.env.READ_VIDEO_MODEL;
-  const inherited = currentProvider();
 
-  const baseUrl = envBase || (typeof cfg.baseUrl === "string" && cfg.baseUrl) || inherited?.baseUrl;
-  let apiKey = envKey || (typeof cfg.apiKey === "string" && cfg.apiKey) || inherited?.apiKey;
-  if (!apiKey && typeof ctx?.getApiKeyAndHeaders === "function") {
+  let baseUrl: string | undefined;
+  let apiKey: string | undefined;
+  let headers: Record<string, string> | undefined;
+  let model: string | undefined;
+  let source: string | undefined;
+
+  // 2. pi live state
+  const providerName = typeof ctx?.model?.provider === "string" ? ctx.model.provider : undefined;
+  if (providerName) {
     try {
-      const r = await ctx.getApiKeyAndHeaders(ctx.model?.provider);
-      apiKey = (typeof r?.apiKey === "string" && r.apiKey) || undefined;
+      // getProviderAuth resolves { auth: { apiKey, headers, baseUrl? }, env }; older pi
+      // versions returned a flat shape, so accept both defensively.
+      const a = await ctx.modelRegistry?.getProviderAuth?.(providerName);
+      const auth = a?.auth ?? a;
+      if (typeof auth?.apiKey === "string" && auth.apiKey) apiKey = auth.apiKey;
+      if (typeof auth?.baseUrl === "string" && auth.baseUrl) baseUrl = auth.baseUrl;
+      if (auth?.headers && typeof auth.headers === "object") headers = auth.headers as Record<string, string>;
+    } catch {
+      /* fall through to other sources */
+    }
+    if (!baseUrl) {
+      try {
+        const prov = ctx.modelRegistry?.getProvider?.(providerName);
+        const b = prov?.baseUrl ?? (prov?.config as any)?.baseUrl;
+        if (typeof b === "string" && b) baseUrl = b;
+      } catch {
+        /* ignore */
+      }
+    }
+    if (!model && typeof ctx?.model?.id === "string") model = ctx.model.id;
+    if (baseUrl || apiKey) source = `ctx.model (${providerName})`;
+  }
+  const cfg = (ctx?.model?.config as any) ?? {};
+  if (!baseUrl && typeof cfg.baseUrl === "string" && cfg.baseUrl) {
+    baseUrl = cfg.baseUrl;
+    source = source ?? "ctx.model.config";
+  }
+  if ((!apiKey || !baseUrl) && typeof ctx?.getApiKeyAndHeaders === "function" && providerName) {
+    try {
+      const r = await ctx.getApiKeyAndHeaders(providerName);
+      if (!apiKey && typeof r?.apiKey === "string" && r.apiKey) apiKey = r.apiKey;
+      if (!baseUrl && typeof r?.baseUrl === "string" && r.baseUrl) baseUrl = r.baseUrl;
     } catch {
       /* ignore */
     }
   }
-  const settings = readSettings();
-  const model =
-    envModel ||
-    (typeof ctx?.model?.id === "string" ? ctx.model.id : undefined) ||
-    settings?.defaultModel ||
-    process.env.PI_MODEL ||
-    undefined;
 
-  return { baseUrl, apiKey, model };
+  // 3. legacy fallback
+  if (!baseUrl || !apiKey) {
+    const inherited = currentProvider();
+    if (inherited) {
+      if (!baseUrl && inherited.baseUrl) {
+        baseUrl = inherited.baseUrl;
+        source = source ?? "settings.json fallback";
+      }
+      if (!apiKey && inherited.apiKey) {
+        apiKey = inherited.apiKey;
+        source = source ?? "settings.json fallback";
+      }
+    }
+  }
+  if (!model) {
+    model = readSettings()?.defaultModel || process.env.PI_MODEL || undefined;
+  }
+
+  // 1. env overrides win
+  if (envBase) { baseUrl = envBase; source = "env"; }
+  if (envKey) apiKey = envKey;
+  if (envModel) model = envModel;
+
+  return { baseUrl, apiKey, model, headers, source };
 }
 
 function buildError(kind: "no_endpoint" | "bad_response" | "other", detail?: string) {
@@ -107,7 +161,7 @@ function buildError(kind: "no_endpoint" | "bad_response" | "other", detail?: str
   };
 }
 
-function writeDiag(ctx: any, baseUrl?: string, apiKey?: string, model?: string) {
+function writeDiag(ctx: any, resolved: { baseUrl?: string; apiKey?: string; model?: string; source?: string }) {
   try {
     const p = path.join(os.homedir(), ".pi", "read-video-diag.json");
     fs.writeFileSync(
@@ -115,9 +169,10 @@ function writeDiag(ctx: any, baseUrl?: string, apiKey?: string, model?: string) 
       JSON.stringify(
         {
           ts: new Date().toISOString(),
-          baseUrl,
-          hasKey: !!apiKey,
-          model,
+          baseUrl: resolved.baseUrl,
+          hasKey: !!resolved.apiKey,
+          source: resolved.source,
+          model: resolved.model,
           model_id: ctx?.model?.id,
           model_provider: ctx?.model?.provider,
           model_keys: ctx?.model ? Object.keys(ctx.model) : null,
@@ -144,8 +199,8 @@ export default function (pi: ExtensionAPI) {
     description:
       "Read a local video file. Sends it (base64 video_url) to a video-capable " +
       "OpenAI-compatible model endpoint and returns the model's description / transcription. " +
-      "Endpoint, key and model default to pi's current provider (ctx.model.config), " +
-      "so a local endpoint like ninfer works automatically. " +
+      "Endpoint, key and model default to pi's live provider (ctx.model + modelRegistry auth, " +
+      "follows in-session /model switches), so a local endpoint like ninfer works automatically. " +
       "Override with READ_VIDEO_BASE_URL / READ_VIDEO_MODEL / READ_VIDEO_API_KEY.",
     parameters: {
       video: {
@@ -175,10 +230,12 @@ export default function (pi: ExtensionAPI) {
         return buildError("other", `video too large (${(st.size / 1024 / 1024).toFixed(1)} MB > ${MAX_BYTES / 1024 / 1024} MB limit)`);
       }
 
-      const { baseUrl, apiKey, model } = await resolveEndpoint(ctx);
+      const resolved = await resolveEndpoint(ctx);
+      // Always write diag so any failure is diagnosable after the fact.
+      writeDiag(ctx, resolved);
+      const { baseUrl, apiKey, model, headers, source } = resolved;
       if (!baseUrl || !apiKey) {
-        writeDiag(ctx, baseUrl, apiKey, model);
-        return buildError("no_endpoint");
+        return buildError("no_endpoint", `resolved from: ${source ?? "nothing"}`);
       }
       if (!model) {
         return buildError("no_endpoint", "no model id resolvable (set READ_VIDEO_MODEL)");
@@ -189,14 +246,17 @@ export default function (pi: ExtensionAPI) {
       const promptText = prompt && prompt.trim() ? prompt.trim() : "Describe this video in detail.";
       const url = baseUrl.replace(/\/+$/, "") + "/chat/completions";
 
+      // Merge provider auth headers (custom authHeader providers); add Bearer only if absent.
+      const reqHeaders: Record<string, string> = { "Content-Type": "application/json", ...(headers ?? {}) };
+      if (apiKey && !reqHeaders["Authorization"] && !reqHeaders["authorization"]) {
+        reqHeaders["Authorization"] = `Bearer ${apiKey}`;
+      }
+
       let resp: Response;
       try {
         resp = await fetch(url, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${apiKey}`,
-          },
+          headers: reqHeaders,
           body: JSON.stringify({
             model,
             messages: [
@@ -211,13 +271,13 @@ export default function (pi: ExtensionAPI) {
           }),
         });
       } catch (e) {
-        return buildError("other", `fetch failed: ${(e as Error).message ?? String(e)}`);
+        return buildError("other", `fetch failed (${url}, source: ${source ?? "?"}): ${(e as Error).message ?? String(e)}`);
       }
 
       const text = await resp.text();
       if (!resp.ok) {
         const snippet = text.length > 400 ? text.slice(0, 400) + "…" : text;
-        return buildError("other", `provider HTTP ${resp.status}: ${snippet}`);
+        return buildError("other", `provider HTTP ${resp.status} (${url}): ${snippet}`);
       }
       let data: any;
       try {

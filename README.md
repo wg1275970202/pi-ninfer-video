@@ -5,9 +5,11 @@ and sends it (base64 `video_url`) to a **video-capable OpenAI-compatible model**
 returning the model's description / transcription.
 
 **No hardcoded keys or endpoints.** The endpoint and API key are inherited from
-pi's **active provider**, resolved from `settings.json` (`defaultProvider` /
-`defaultModel`) plus the pi agent dir's `models.json`, so if pi is using a local
-ninfer instance, `read_video` automatically uses that instance's base URL and key.
+pi's **active provider** — the live `ctx.model` (which follows in-session `/model`
+switches) resolved via `ctx.modelRegistry`, falling back to `settings.json`
+(`defaultProvider` / `defaultModel`) plus the pi agent dir's `models.json`. So if
+pi is using a local ninfer instance, `read_video` automatically uses that
+instance's base URL and key.
 
 **Tested against a local [NInfer](https://github.com/Neroued/ninfer)** serving
 Qwen3.8-27B (video-capable). The mechanism is provider-agnostic — it inherits
@@ -32,18 +34,30 @@ Or manually: clone / copy this directory to `~/.pi/agent/extensions/pi-ninfer-vi
 
 ## How it picks the endpoint + key
 
-Resolution order (first non-empty value wins):
+Resolution order (first non-empty value wins), tried in this priority:
 
-| value    | order                                              |
-|----------|----------------------------------------------------|
-| base URL | `READ_VIDEO_BASE_URL` → current provider's `baseUrl` |
-| model    | `READ_VIDEO_MODEL` → active model → `PI_MODEL`        |
-| api key  | `READ_VIDEO_API_KEY` → current provider's `apiKey`  |
+1. **Env overrides** — `READ_VIDEO_BASE_URL` / `READ_VIDEO_API_KEY` / `READ_VIDEO_MODEL`.
+2. **pi live state** — the *active* model from `ctx.model` (this reflects in-session
+   `/model` switches), resolved through `ctx.modelRegistry.getProviderAuth()` /
+   `getProvider()`. This is the same source pi itself uses to send requests, so it
+   covers `baseUrl`, `apiKey`, and any custom auth headers, including for providers
+   registered via `pi.registerProvider()`.
+3. **Legacy fallback** — `PI_PROVIDER` env when set, otherwise `settings.json`'s
+   `defaultProvider` (both read from the pi agent dir, `PI_CODING_AGENT_DIR`); its
+   `baseUrl`/`apiKey` come from `models.json`. Kept for older pi versions where
+   `ctx.model` is not injected.
 
-The active provider is `PI_PROVIDER` when set, otherwise `settings.json`'s
-`defaultProvider` (both in the pi agent dir, `PI_CODING_AGENT_DIR`); its
-`baseUrl`/`apiKey` come from `models.json`. Each user's pi reads **their own**
-`models.json` — no key ever ships inside the package.
+> **Note on step 2 vs step 3.** `settings.json`'s `defaultProvider` is the *global*
+> default and does **not** follow an in-session `/model` switch. The extension prefers
+> the live `ctx.model` precisely so that switching models mid-session (e.g. to a
+> video-capable provider) is honored without editing `settings.json`. The legacy
+> fallback only kicks in when `ctx.model` is unavailable.
+
+Each user's pi reads **their own** `models.json` — no key ever ships inside the package.
+
+Every resolution attempt is written to `~/.pi/read-video-diag.json` (including which
+source won and the resolved `baseUrl`), and `fetch`/HTTP errors include the target URL
+and source, so a misrouted endpoint is diagnosable after the fact.
 
 So on a machine where pi's active provider is a local ninfer endpoint,
 `read_video` just works with zero configuration.
