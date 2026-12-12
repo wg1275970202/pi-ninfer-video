@@ -12,12 +12,12 @@ pi is using a local ninfer instance, `read_video` automatically uses that
 instance's base URL and key.
 
 **Tested against a local [NInfer](https://github.com/Neroued/ninfer)** serving
-Qwen3.8-27B (video-capable), and against a **Strata** endpoint serving Qwen4
+Qwen3.8-27B (video-capable), and against a **basalt** endpoint serving Qwen4
 (video-capable build, `input_modalities: text/image/video`). The mechanism is
-provider-agnostic — it inherits whatever provider pi is currently using — but
-with one hard requirement: that provider's model must genuinely accept **video**
-input. Endpoints that only take text/image connect fine but cannot see video
-frames.
+provider-agnostic — it inherits whatever
+provider pi is currently using — but with one hard requirement: that provider's
+model must genuinely accept **video** input. Endpoints that only take text/image
+connect fine but cannot see video frames.
 
 ## Install
 
@@ -103,4 +103,4 @@ OpenAI-compatible backend whose model actually accepts video input:
 | llama.cpp / mtmd (new) | yes | ⚠️ version-dependent |
 | LocalAI (new) | yes | ⚠️ version-dependent |
 | Ollama (stock) | no | ❌ |
-| Strata (Qwen4, video-capable build) | yes | ✅ tested |
+| basalt | yes | ✅ tested |
